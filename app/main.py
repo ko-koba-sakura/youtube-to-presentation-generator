@@ -1,12 +1,13 @@
 import os
+from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from starlette.background import BackgroundTask
 from app.services.youtube_service import (
+    cleanup_generated_downloads,
     process_youtube_to_presentation,
-    cleanup_all_source_cache,
     cleanup_source_cache_for_task,
     TEMP_DIR,
 )
@@ -15,7 +16,16 @@ from app.services.youtube_service import (
 from dotenv import load_dotenv
 load_dotenv()
 
-app = FastAPI(title="YouTube to Presentation Generator API")
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    try:
+        yield
+    finally:
+        cleanup_generated_downloads()
+
+
+app = FastAPI(title="YouTube to Presentation Generator API", lifespan=lifespan)
 
 # リクエストスキーマ
 class GenerateRequest(BaseModel):
@@ -85,20 +95,6 @@ def generate_presentation_api(req: GenerateRequest):
         import traceback
         print(f"ERROR: {traceback.format_exc()}")
         raise HTTPException(status_code=500, detail="処理中に予期しないエラーが発生しました。ログを確認してください。")
-
-
-@app.post("/api/source-cache/clear")
-def clear_source_cache_api():
-    """
-    保持中の動画・字幕ソースキャッシュをすべて削除する。
-    """
-    try:
-        cleanup_all_source_cache()
-        return {"success": True}
-    except Exception as e:
-        import traceback
-        print(f"ERROR: {traceback.format_exc()}")
-        raise HTTPException(status_code=500, detail=f"ソースキャッシュの削除に失敗しました: {e}")
 
 
 def _translate_error(error_msg: str) -> str:

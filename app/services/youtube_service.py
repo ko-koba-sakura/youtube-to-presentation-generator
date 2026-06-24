@@ -142,6 +142,32 @@ def cleanup_all_source_cache() -> None:
             print(f"ソースキャッシュファイルを削除しました: {abs_entry_path}")
 
 
+def cleanup_generated_downloads() -> None:
+    abs_temp_root = os.path.abspath(TEMP_DIR)
+    source_cache_name = os.path.basename(SOURCE_CACHE_DIR)
+
+    if not os.path.isdir(abs_temp_root):
+        os.makedirs(abs_temp_root, exist_ok=True)
+        return
+
+    for entry_name in os.listdir(abs_temp_root):
+        if entry_name == source_cache_name:
+            continue
+
+        entry_path = os.path.join(abs_temp_root, entry_name)
+        abs_entry_path = os.path.abspath(entry_path)
+        if not abs_entry_path.startswith(abs_temp_root + os.sep):
+            print(f"想定外のダウンロードパスのため削除をスキップします: {entry_path}")
+            continue
+
+        if os.path.isdir(abs_entry_path):
+            shutil.rmtree(abs_entry_path)
+            print(f"生成済みダウンロードを削除しました: {abs_entry_path}")
+        elif os.path.isfile(abs_entry_path):
+            os.remove(abs_entry_path)
+            print(f"生成済みダウンロードファイルを削除しました: {abs_entry_path}")
+
+
 def sanitize_filename(title: str, max_length: int = 200) -> str:
     """
     動画タイトルをファイルシステムセーフなファイル名に変換する。
@@ -235,30 +261,93 @@ def get_transcript(url: str, video_id: str) -> list:
         return []
 
 
+def _get_video_codec_name(video_path: str) -> str | None:
+    cmd = [
+        "ffprobe",
+        "-v", "error",
+        "-select_streams", "v:0",
+        "-show_entries", "stream=codec_name",
+        "-of", "default=noprint_wrappers=1:nokey=1",
+        video_path,
+    ]
+    try:
+        result = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return None
+
+    if result.returncode != 0:
+        return None
+
+    codec_names = result.stdout.strip().splitlines()
+    return codec_names[0].lower() if codec_names else None
+
+
 def download_video(url: str, output_path: str, metadata_path: str) -> str:
     """
     yt-dlpを使用して画像抽出用に高精細な動画（例: 1080p）をダウンロードする。
     """
     cached_metadata = _load_source_metadata(metadata_path)
     download_required = not os.path.exists(output_path)
+    cached_codec = _get_video_codec_name(output_path) if not download_required else None
+    if cached_codec == "av1":
+        print(f"既存キャッシュが AV1 のため H.264 系で再取得します: {output_path}")
+        os.remove(output_path)
+        download_required = True
 
-    ydl_opts = {
-        'format': 'bestvideo[height<=1080][ext=mp4]/best[height<=1080][ext=mp4]/best[ext=mp4]',  # 高画質なスライド画像抽出のため1080p以下の最高画質MP4を選択
-        'outtmpl': output_path,
-        'quiet': True,
-        'no_warnings': True,
-    }
+    preferred_format = (
+        'bestvideo[vcodec^=avc1][height<=1080][ext=mp4]/'
+        'bestvideo[vcodec^=h264][height<=1080][ext=mp4]/'
+        'best[vcodec^=avc1][height<=1080][ext=mp4]/'
+        'best[vcodec^=h264][height<=1080][ext=mp4]'
+    )
+    retry_h264_format = (
+        'bestvideo[vcodec*=avc][height<=1080][ext=mp4]/'
+        'best[vcodec*=avc][height<=1080][ext=mp4]/'
+        'bestvideo[vcodec!*=av01][vcodec!*=vp9][height<=1080][ext=mp4]/'
+        'best[vcodec!*=av01][vcodec!*=vp9][height<=1080][ext=mp4]'
+    )
+
+    def _download_with_format(format_selector: str, message: str) -> dict:
+        print(message)
+        ydl_opts = {
+            'format': format_selector,
+            'outtmpl': output_path,
+            'quiet': True,
+            'no_warnings': True,
+        }
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            return ydl.extract_info(url, download=True)
+
     try:
         if download_required:
-            print("動画をダウンロードします。")
+            info = _download_with_format(preferred_format, "動画をダウンロードします。")
+            downloaded_codec = _get_video_codec_name(output_path)
+            if downloaded_codec == "av1":
+                print("AV1 で保存されたため、H.264 条件で再ダウンロードします。")
+                os.remove(output_path)
+                info = _download_with_format(retry_h264_format, "H.264 系動画を再取得中...")
+                downloaded_codec = _get_video_codec_name(output_path)
+                if downloaded_codec == "av1":
+                    os.remove(output_path)
+                    raise ValueError("AV1 動画しか取得できませんでした。H.264 形式の動画を取得できませんでした。")
         else:
             print(f"既存の動画キャッシュを再利用します: {output_path}")
+            with yt_dlp.YoutubeDL({
+                'format': preferred_format,
+                'outtmpl': output_path,
+                'quiet': True,
+                'no_warnings': True,
+            }) as ydl:
+                info = ydl.extract_info(url, download=False)
 
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=download_required)
-            title = info.get('title') or cached_metadata.get("title") or 'YouTube Video'
-            _save_source_metadata(metadata_path, title, url)
-            return title
+        title = info.get('title') or cached_metadata.get("title") or 'YouTube Video'
+        _save_source_metadata(metadata_path, title, url)
+        return title
     except yt_dlp.utils.DownloadError as e:
         error_msg = str(e)
         if "Video unavailable" in error_msg:
@@ -356,49 +445,6 @@ def get_keyframe_timestamps_cached(video_path: str, cap: cv2.VideoCapture) -> li
     return [i / fps for i in range(0, total_frames, step)]
 
 
-def _open_video_with_pyav(video_path: str):
-    try:
-        import av
-    except ImportError as e:
-        raise RuntimeError(
-            "AV1 動画のデコードに必要な PyAV が見つかりません。setup.sh を再実行してください。"
-        ) from e
-
-    container = av.open(video_path)
-    if not container.streams.video:
-        container.close()
-        raise RuntimeError("動画ストリームが見つかりませんでした。")
-
-    stream = container.streams.video[0]
-    frame_rate = stream.average_rate or stream.base_rate
-    fps = float(frame_rate) if frame_rate else 0.0
-    duration = float(stream.duration * stream.time_base) if stream.duration and stream.time_base else 0.0
-    total_frames = stream.frames or (int(duration * fps) if duration > 0 and fps > 0 else 0)
-    return container, stream, fps, total_frames, duration
-
-
-def _read_frame_with_pyav(container, stream, timestamp: float, fps: float):
-    time_base = float(stream.time_base) if stream.time_base else None
-    if time_base is None or time_base <= 0:
-        raise RuntimeError("AV1 動画の time_base を取得できませんでした。")
-
-    seek_target = max(0, int(timestamp / time_base))
-    container.seek(seek_target, stream=stream, any_frame=False, backward=True)
-    tolerance = 1.0 / max(fps, 1.0)
-
-    for frame in container.decode(stream):
-        if frame.pts is None:
-            continue
-
-        frame_time = float(frame.time) if frame.time is not None else float(frame.pts * stream.time_base)
-        if frame_time + tolerance < timestamp:
-            continue
-
-        return frame.to_ndarray(format="bgr24")
-
-    return None
-
-
 def detect_static_scenes(
     video_path: str,
     change_level: int = 5,
@@ -440,54 +486,22 @@ def detect_static_scenes(
     print(f"比較解像度: {comparison_resolution}")
     print("検出方式: 基準フレームとの差分でスライド切替を判定")
 
-    video_codec = None
-    pyav_container = None
-    pyav_stream = None
-    cap = None
+    cap = cv2.VideoCapture(video_path)
+    if not cap.isOpened():
+        raise RuntimeError("動画ファイルを開けませんでした。")
 
-    try:
-        probe_cmd = [
-            "ffprobe",
-            "-v", "error",
-            "-select_streams", "v:0",
-            "-show_entries", "stream=codec_name",
-            "-of", "default=noprint_wrappers=1:nokey=1",
-            video_path,
-        ]
-        probe_result = subprocess.run(probe_cmd, capture_output=True, text=True, timeout=30)
-        if probe_result.returncode == 0:
-            codec_names = probe_result.stdout.strip().splitlines()
-            video_codec = codec_names[0].lower() if codec_names else None
-    except (FileNotFoundError, subprocess.TimeoutExpired):
-        video_codec = None
-
-    use_pyav_decoder = video_codec == "av1"
-
-    if use_pyav_decoder:
-        pyav_container, pyav_stream, fps, total_frames, duration = _open_video_with_pyav(video_path)
-    else:
-        cap = cv2.VideoCapture(video_path)
-        if not cap.isOpened():
-            raise RuntimeError("動画ファイルを開けませんでした。")
-
-        fps = cap.get(cv2.CAP_PROP_FPS)
-        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-        duration = total_frames / fps if fps > 0 else 0
-
+    fps = cap.get(cv2.CAP_PROP_FPS)
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    duration = total_frames / fps if fps > 0 else 0
     if fps <= 0:
-        if cap is not None:
-            cap.release()
-        if pyav_container is not None:
-            pyav_container.close()
+        cap.release()
         raise RuntimeError("動画の FPS を取得できませんでした。")
 
     print(f"動画解析開始: FPS={fps:.2f}, 総フレーム数={total_frames}, 長さ={duration:.2f}秒")
-    if use_pyav_decoder:
-        print("AV1 動画のため PyAV デコーダーを使用します。")
 
     # I フレームのタイムスタンプを取得（改善版）
     print("I フレーム（キーフレーム）のタイムスタンプを取得中...")
-    keyframe_times = get_keyframe_timestamps_cached(video_path, cap) if cap is not None else get_keyframe_timestamps(video_path)
+    keyframe_times = get_keyframe_timestamps_cached(video_path, cap)
     print(f"参照する I フレーム数: {len(keyframe_times)}")
 
     scenes = []
@@ -515,16 +529,11 @@ def detect_static_scenes(
             if (i + 1) % max(1, len(keyframe_times) // 10) == 0:
                 print(f"  進捗: {i+1}/{len(keyframe_times)} ({(i+1)*100//len(keyframe_times)}%)")
 
-            if use_pyav_decoder:
-                frame = _read_frame_with_pyav(pyav_container, pyav_stream, ts, fps)
-                if frame is None:
-                    continue
-            else:
-                frame_idx = int(ts * fps)
-                cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
-                ret, frame = cap.read()
-                if not ret:
-                    continue
+            frame_idx = int(ts * fps)
+            cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
+            ret, frame = cap.read()
+            if not ret:
+                continue
 
             gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
             gray_small = cv2.resize(gray, (resize_width, resize_height))
@@ -543,10 +552,7 @@ def detect_static_scenes(
                 changed_count += 1
                 print(f"  スライド切替検出: {ts:.2f}秒 (MAD={mad:.1f})")
     finally:
-        if cap is not None:
-            cap.release()
-        if pyav_container is not None:
-            pyav_container.close()
+        cap.release()
 
     print(f"フレーム処理完了: {processed_count} フレーム処理, {changed_count} 回の切替を検出")
 

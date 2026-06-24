@@ -21,6 +21,15 @@ if [ ! -x "${VENV_PYTHON}" ]; then
   exit 1
 fi
 
+cleanup_downloads() {
+  "${VENV_PYTHON}" - <<'PY'
+from app.services.youtube_service import cleanup_generated_downloads
+cleanup_generated_downloads()
+PY
+}
+
+trap cleanup_downloads EXIT
+
 echo "[1/2] Starting local Web server..."
 
 if command -v xdg-open >/dev/null 2>&1; then

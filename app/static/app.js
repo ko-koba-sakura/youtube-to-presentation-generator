@@ -19,7 +19,6 @@ document.addEventListener("DOMContentLoaded", () => {
     const resultSlideCount = document.getElementById("result-slide-count");
     const downloadBtn = document.getElementById("download-btn");
     const previewContainer = document.getElementById("slides-preview-container");
-    const exitBtn = document.getElementById("exit-btn");
 
     // 変化レベル（1〜10）のラベルテキスト
     const changeLevelTexts = {
@@ -135,32 +134,8 @@ document.addEventListener("DOMContentLoaded", () => {
         comparisonResolutionEnabled.disabled = isGenerating;
         aiSummaryEnabled.disabled = isGenerating;
         submitBtn.disabled = isGenerating;
-        exitBtn.disabled = isGenerating;
         submitBtnLabel.textContent = isGenerating ? "生成中..." : "プレゼンテーションを生成する";
     }
-
-    exitBtn.addEventListener("click", async () => {
-        exitBtn.disabled = true;
-        showToast("progress", "終了処理中", "動画と字幕のソースキャッシュを削除しています...", 10000, { replace: true, closeable: false });
-
-        try {
-            const response = await fetch("/api/source-cache/clear", {
-                method: "POST"
-            });
-            const data = await response.json();
-            if (!response.ok || !data.success) {
-                throw new Error(data.detail || "ソースキャッシュの削除に失敗しました。");
-            }
-
-            showToast("success", "終了しました", "ソースキャッシュを削除しました。", 2500, { replace: true });
-            setTimeout(() => {
-                window.location.replace("about:blank");
-            }, 600);
-        } catch (error) {
-            exitBtn.disabled = false;
-            showToast("error", "終了処理に失敗しました", error.message || "ソースキャッシュの削除に失敗しました。", 6000, { replace: true });
-        }
-    });
 
     // フォーム送信処理
     form.addEventListener("submit", async (e) => {
